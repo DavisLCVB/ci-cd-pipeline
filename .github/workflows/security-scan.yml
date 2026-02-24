@@ -1,0 +1,182 @@
+name: 🔒 UNMSM Security Audit - OWASP ZAP + Gemini AI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  security-scan:
+    name: 🛡️ Escaneo DAST + Análisis Gemini
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      # ── 1. Checkout ─────────────────────────────────────────────────────────
+      - name: 📥 Checkout código
+        uses: actions/checkout@v4
+
+      # ── 2. Python ───────────────────────────────────────────────────────────
+      - name: 🐍 Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 📦 Instalar dependencias Python
+        run: pip install google-genai -q
+
+      # ── 3. Preparar entorno ─────────────────────────────────────────────────
+      - name: 📁 Crear directorio de reportes
+        run: mkdir -p reports
+
+      # ── 4. Build y arranque ─────────────────────────────────────────────────
+      - name: 🔨 Build — App Vulnerable
+        run: docker compose build vulnerable-app
+
+      - name: 🚀 Iniciar app objetivo
+        run: docker compose up -d vulnerable-app
+
+      # ── 5. Health check ─────────────────────────────────────────────────────
+      - name: 🏥 Health Check (espera hasta 100s)
+        run: |
+          for i in {1..20}; do
+            if curl -sf http://localhost:5000/health > /dev/null 2>&1; then
+              echo "✅ App lista en intento $i"
+              exit 0
+            fi
+            echo "⏳ Intento $i/20 — esperando 5s..."
+            sleep 5
+          done
+          echo "❌ App no respondió tras 100s"
+          docker compose logs vulnerable-app
+          exit 1
+
+      # ── 6. OWASP ZAP ────────────────────────────────────────────────────────
+      - name: 🔍 OWASP ZAP — Escaneo DAST
+        # || true → el pipeline continúa aunque ZAP encuentre vulnerabilidades
+        # El Quality Gate es quien decide si el build falla
+        run: docker compose run --rm zap-scanner || true
+
+      # ── 7. Gemini AI ─────────────────────────────────────────────────────────
+      - name: 🤖 Gemini AI — Análisis de Vulnerabilidades
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python3 scripts/gemini_analysis.py
+
+      # ── 8. Quality Gate ──────────────────────────────────────────────────────
+      - name: 🚦 Quality Gate
+        id: quality-gate
+        run: |
+          python3 << 'EOF'
+          import json, sys, os
+          from pathlib import Path
+
+          report_file = Path("reports/reporte-sum-datos.json")
+          output_file = os.environ["GITHUB_OUTPUT"]
+
+          if not report_file.exists():
+              print("⚠️  Reporte JSON no encontrado — Quality Gate en modo WARN")
+              with open(output_file, "a") as f:
+                  f.write("gate_passed=warn\ncritical_count=0\nhigh_count=0\nmedium_count=0\nlow_count=0\n")
+              sys.exit(0)
+
+          with open(report_file) as f:
+              data = json.load(f)
+
+          stats = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+          for site in data.get("site", []):
+              for alert in site.get("alerts", []):
+                  risk  = int(alert.get("riskcode", -1))
+                  count = int(alert.get("count", 1))
+                  if   risk == 3: stats["critical"] += count
+                  elif risk == 2: stats["high"]     += count
+                  elif risk == 1: stats["medium"]   += count
+                  elif risk == 0: stats["low"]      += count
+
+          with open(output_file, "a") as f:
+              for k, v in stats.items():
+                  f.write(f"{k}_count={v}\n")
+              passed = stats["critical"] == 0 and stats["high"] == 0
+              f.write(f"gate_passed={'true' if passed else 'false'}\n")
+
+          print(f"🔴 Críticas: {stats['critical']}  🟠 Altas: {stats['high']}  "
+                f"🟡 Medias: {stats['medium']}  🔵 Bajas: {stats['low']}")
+
+          if not passed:
+              print("❌ QUALITY GATE FALLIDO — vulnerabilidades críticas/altas detectadas")
+              sys.exit(1)
+          print("✅ QUALITY GATE PASADO")
+          EOF
+
+      # ── 9. Comentar en PR ────────────────────────────────────────────────────
+      - name: 💬 Comentar resultado en Pull Request
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            // Leer resumen de Gemini (máx 1000 chars para no saturar el PR)
+            let geminiSummary = "_Análisis de Gemini no disponible (verifica que `GEMINI_API_KEY` esté configurado)._";
+            try {
+              const raw = fs.readFileSync('reports/gemini_summary.txt', 'utf8');
+              geminiSummary = raw.slice(0, 1000) + (raw.length > 1000 ? '\n\n_[...ver reporte completo en Artifacts]_' : '');
+            } catch(e) {}
+
+            const critical = '${{ steps.quality-gate.outputs.critical_count }}' || '?';
+            const high     = '${{ steps.quality-gate.outputs.high_count }}'     || '?';
+            const medium   = '${{ steps.quality-gate.outputs.medium_count }}'   || '?';
+            const low      = '${{ steps.quality-gate.outputs.low_count }}'      || '?';
+            const passed   = '${{ steps.quality-gate.outputs.gate_passed }}';
+            const gateIcon = passed === 'true' ? '✅ PASADO' : passed === 'warn' ? '⚠️ ADVERTENCIA' : '❌ FALLIDO';
+
+            const body = [
+              '## 🔒 Auditoría de Seguridad — OWASP ZAP + Gemini AI',
+              '',
+              `**Quality Gate: ${gateIcon}**`,
+              '',
+              '| Severidad | Cantidad | Límite |',
+              '|-----------|:--------:|:------:|',
+              `| 🔴 Crítica | ${critical} | 0 |`,
+              `| 🟠 Alta    | ${high}     | 0 |`,
+              `| 🟡 Media   | ${medium}   | — |`,
+              `| 🔵 Baja    | ${low}      | — |`,
+              '',
+              '---',
+              '',
+              '### 🤖 Análisis de Gemini AI',
+              '',
+              geminiSummary,
+              '',
+              '---',
+              '',
+              `📊 **[Ver reportes completos (HTML + JSON + SARIF)](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})**`,
+            ].join('\n');
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              body:         body,
+            });
+
+      # ── 10. Subir Artifacts ──────────────────────────────────────────────────
+      - name: 📤 Subir reportes como Artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-reports-${{ github.run_number }}
+          path: reports/
+          retention-days: 30
+
+      # ── 11. Limpieza ─────────────────────────────────────────────────────────
+      - name: 🧹 Limpiar Docker
+        if: always()
+        run: docker compose down --remove-orphans

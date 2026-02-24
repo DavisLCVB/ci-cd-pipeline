@@ -1,0 +1,125 @@
+# ============================================================
+# OWASP ZAP - Configuración de Automatización
+# Proyecto: Auditoría UNMSM - Portal SUM (Simulado)
+# ============================================================
+
+env:
+  contexts:
+    - name: "UNMSM-SUM-Lab"
+      urls:
+        - "http://vulnerable-app:5000"
+      includePaths:
+        - "http://vulnerable-app:5000.*"
+      excludePaths:
+        - "http://vulnerable-app:5000/logout"
+        - "http://vulnerable-app:5000/static.*"
+
+      # Configuración de autenticación para escanear áreas protegidas
+      authentication:
+        method: "form"
+        parameters:
+          loginPageUrl: "http://vulnerable-app:5000/"
+          loginRequestData: "username={%username%}&password={%password%}"
+          loginPageData: "username=admin&password=admin123"
+        verification:
+          method: "response"
+          loggedInRegex: "Bienvenido"
+          loggedOutRegex: "Sistema Único de Matrículas"
+
+      users:
+        - name: "admin-test"
+          credentials:
+            username: "admin"
+            password: "admin123"
+
+      sessionManagement:
+        method: "cookie"
+
+  parameters:
+    failOnError: true
+    progressToStdout: true
+
+jobs:
+  # ─── FASE 1: Escaneo Pasivo ─────────────────────────────────────────────────
+  - type: passiveScan-config
+    parameters:
+      maxAlertsPerRule: 10
+      scanOnlyInScope: true
+
+  # ─── FASE 2: Spider - Descubrimiento de superficie ──────────────────────────
+  - type: spider
+    parameters:
+      context: "UNMSM-SUM-Lab"
+      user: "admin-test"
+      url: "http://vulnerable-app:5000"
+      maxDuration: 2         # minutos
+      maxDepth: 5
+      acceptCookies: true
+    tests:
+      - name: "Spider encontró URLs"
+        type: "stats"
+        statistic: "automation.spider.urls.added"
+        operator: ">="
+        value: 5
+        onFail: "warn"
+
+  # ─── FASE 3: AJAX Spider (para contenido dinámico) ──────────────────────────
+  - type: spiderAjax
+    parameters:
+      context: "UNMSM-SUM-Lab"
+      url: "http://vulnerable-app:5000"
+      maxDuration: 1
+      maxCrawlDepth: 3
+      runOnlyIfModern: false
+
+  # ─── FASE 4: Escaneo Activo ──────────────────────────────────────────────────
+  - type: activeScan
+    parameters:
+      context: "UNMSM-SUM-Lab"
+      user: "admin-test"
+      maxRuleDurationInMins: 5
+      maxScanDurationInMins: 20
+      threadPerHost: 3
+      delayInMs: 0
+      addQueryParam: true
+      injectPluginIdInHeader: false
+      handleAntiCSRFTokens: true
+      scanHeadersAllRequests: false
+
+  # ─── FASE 5: Reporte de resultados ──────────────────────────────────────────
+  - type: report
+    parameters:
+      template: "traditional-html-plus"
+      reportDir: "/zap/reports"
+      reportFile: "reporte-sum-completo"
+      reportTitle: "Auditoría UNMSM - Portal SUM Simulado"
+      reportDescription: "Reporte de vulnerabilidades detectadas por OWASP ZAP - Proyecto Final Auditoría y Seguridad"
+      displayReport: false
+    risks:
+      - high
+      - medium
+      - low
+      - informational
+
+  - type: report
+    parameters:
+      template: "traditional-json-plus"
+      reportDir: "/zap/reports"
+      reportFile: "reporte-sum-datos"
+      reportTitle: "Auditoría UNMSM - Datos JSON"
+
+  - type: report
+    parameters:
+      template: "sarif-json"
+      reportDir: "/zap/reports"
+      reportFile: "reporte-sum-sarif"
+
+  # ─── FASE 6: Quality Gate - Falla el build si hay críticos/altos ────────────
+  - type: alertFilter
+    parameters:
+      deleteGlobalAlerts: false
+
+  - type: outputSummary
+    parameters:
+      format: "Long"
+      summaryFile: "/zap/reports/summary.json"

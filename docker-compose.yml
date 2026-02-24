@@ -1,0 +1,87 @@
+# ============================================================
+# Docker Compose - Pipeline de Seguridad UNMSM
+# OWASP ZAP + Aplicación Vulnerable Simulada
+# ============================================================
+# Uso:
+#   docker compose up --build          → Levanta todo y escanea
+#   docker compose up vulnerable-app   → Solo la app
+#   docker compose logs zap-scanner    → Ver resultados ZAP
+# ============================================================
+
+version: "3.9"
+
+networks:
+  security-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
+
+volumes:
+  zap-reports:
+
+services:
+
+  # ─────────────────────────────────────────────────────────────
+  # TARGET 1: Aplicación Vulnerable (simulando SUM + Trámite)
+  # Reemplaza esto por el sistema de tu compa cuando esté listo
+  # ─────────────────────────────────────────────────────────────
+  vulnerable-app:
+    build:
+      context: ./vulnerable-app
+      dockerfile: Dockerfile
+    container_name: unmsm-vulnerable-lab
+    networks:
+      security-net:
+        ipv4_address: 172.20.0.10
+    ports:
+      - "5000:5000"   # Acceso local para desarrollo
+    environment:
+      - FLASK_ENV=development
+      - PYTHONUNBUFFERED=1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 5s
+      timeout: 10s
+      retries: 10
+      start_period: 15s
+    restart: "no"
+
+  # ─────────────────────────────────────────────────────────────
+  # TARGET 2: Sistema de tu compa (descomentar cuando esté listo)
+  # ─────────────────────────────────────────────────────────────
+  # sistema-compas:
+  #   image: nombre-imagen-de-tus-compas
+  #   container_name: unmsm-sistema-compas
+  #   networks:
+  #     security-net:
+  #       ipv4_address: 172.20.0.11
+  #   ports:
+  #     - "8080:8080"
+  #   healthcheck:
+  #     test: ["CMD", "curl", "-f", "http://localhost:8080/"]
+  #     interval: 5s
+  #     retries: 10
+
+  # ─────────────────────────────────────────────────────────────
+  # OWASP ZAP Scanner - Se ejecuta DESPUÉS de que los targets
+  # estén saludables (depends_on + condition: service_healthy)
+  # ─────────────────────────────────────────────────────────────
+  zap-scanner:
+    image: ghcr.io/zaproxy/zaproxy:stable
+    container_name: unmsm-zap-scanner
+    networks:
+      - security-net
+    depends_on:
+      vulnerable-app:
+        condition: service_healthy
+    volumes:
+      - ./zap:/zap/wrk:ro          # Configuración de ZAP (read-only)
+      - ./reports:/zap/reports:rw  # Reportes generados (escritura)
+    environment:
+      - ZAP_PORT=8090
+    command: >
+      zap.sh -cmd
+      -autorun /zap/wrk/zap-config.yaml
+    user: "zap"
+    restart: "no"
